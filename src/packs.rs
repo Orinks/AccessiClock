@@ -23,8 +23,9 @@ pub struct Pack {
 }
 fn relative(p: &Path) -> Result<()> {
     ensure!(
-        p.components().all(|c| matches!(c, Component::Normal(_)))
-            && !p.to_string_lossy().contains([':', '\\']),
+        !p.as_os_str().is_empty() && p.components().all(|c| {
+            matches!(c, Component::Normal(name) if !name.to_string_lossy().contains([':', '\\']))
+        }),
         "Unsafe sound path {}",
         p.display()
     );
@@ -281,6 +282,21 @@ mod tests {
             } else {
                 assert_eq!(p.unwrap().resolve("ambient_tock").unwrap(), dir.join(file))
             }
+        }
+    }
+    #[test]
+    fn safe_native_separators() {
+        assert!(relative(&Path::new("folder").join("test.wav")).is_ok());
+        for invalid in [
+            "",
+            "../file",
+            "/absolute",
+            "C:/file",
+            "folder/../clip",
+            r"..\file",
+            "a.wav:stream",
+        ] {
+            assert!(relative(Path::new(invalid)).is_err(), "{invalid}");
         }
     }
     #[test]
