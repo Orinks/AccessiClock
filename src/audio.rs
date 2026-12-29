@@ -28,6 +28,22 @@ pub fn devices() -> Vec<(String, String)> {
     }
     result
 }
+fn with_fallback<T>(
+    device: &str,
+    open: impl Fn(&str) -> Result<T>,
+    warn: impl FnOnce(String),
+) -> Result<T> {
+    match open(device) {
+        Err(e) if !device.is_empty() => {
+            let default = open("")?;
+            warn(format!(
+                "Selected device unavailable ({e}). Using system default"
+            ));
+            Ok(default)
+        }
+        other => other,
+    }
+}
 fn output(device: &str) -> Result<MixerDeviceSink> {
     if !device.is_empty() {
         let id = device.parse().ok().context("Invalid output device ID")?;
@@ -120,11 +136,37 @@ fn ambient_loop(path: PathBuf) -> Result<impl rodio::Source<Item = f32>> {
     Ok(rodio::buffer::SamplesBuffer::new(channels, rate, samples).repeat_infinite())
 }
 
+// Construct two one-second slots on the mixer clock. GUI delays and TTS
+// synthesis cannot stretch the beat of a running pair.
+fn pair(paths: Option<[PathBuf; 2]>) -> Result<rodio::buffer::SamplesBuffer> {
+    let channels = 1.try_into().unwrap();
+    let rate = 48000.try_into().unwrap();
+    let mut data = Vec::with_capacity(96000);
+    for i in 0..2 {
+        if let Some(files) = &paths {
+            let decoded = Decoder::try_from(File::open(&files[i])?)?;
+            data.extend(
+                rodio::source::UniformSourceIterator::new(decoded, channels, rate).take(48000),
+            );
+        } else {
+            data.extend(click(i == 1));
+        }
+        data.resize((i + 1) * 48000, 0.);
+    }
+    Ok(rodio::buffer::SamplesBuffer::new(channels, rate, data))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Channel {
+    Cue,
+    Voice,
+    Ambient,
+}
 pub enum Sound {
     Loop(PathBuf),
     Clips(Vec<PathBuf>),
     Speech(String),
-    Click(bool),
+    Pair(Option<[PathBuf; 2]>),
 }
 enum Request {
     SilenceTick,
@@ -132,7 +174,7 @@ enum Request {
         sound: Sound,
         level: u8,
         settings: Box<Settings>,
-        ambient: bool,
+        channel: Channel,
     },
     Stop,
 }
@@ -149,6 +191,7 @@ impl Audio {
             let mut current = String::new();
             let mut queue: Option<Player> = None;
             let mut tick: Option<Player> = None;
+            let mut voice: Option<Player> = None;
             while let Ok(request) = rx.recv() {
                 if matches!(request, Request::SilenceTick) {
                     if let Some(player) = &tick {
@@ -160,25 +203,33 @@ impl Audio {
                     sound,
                     level,
                     settings,
-                    ambient,
+                    channel,
                 } = request
                 else {
                     queue = None;
                     tick = None;
+                    voice = None;
                     sink = None;
                     continue;
                 };
                 let result = (|| -> Result<()> {
                     if sink.is_none() || current != settings.audio_device_name {
-                        let stream = output(&settings.audio_device_name)?;
+                        let stream = with_fallback(&settings.audio_device_name, output, |msg| {
+                            let _ = report.send(msg);
+                        })?;
                         current = settings.audio_device_name.clone();
                         queue = Some(Player::connect_new(stream.mixer()));
                         tick = Some(Player::connect_new(stream.mixer()));
+                        voice = Some(Player::connect_new(stream.mixer()));
                         sink = Some(stream);
                     }
-                    let channel = if ambient { &tick } else { &queue };
-                    let player = channel.as_ref().context("No output")?;
-                    if ambient && !player.empty() {
+                    let target = match channel {
+                        Channel::Cue => &queue,
+                        Channel::Voice => &voice,
+                        Channel::Ambient => &tick,
+                    };
+                    let player = target.as_ref().context("No output")?;
+                    if channel == Channel::Ambient && !player.empty() {
                         return Ok(());
                     }
                     // Volume belongs to the queued source, never to a shared player.
@@ -186,7 +237,9 @@ impl Audio {
                     let gain = f32::from(level) / 100.;
                     match sound {
                         Sound::Loop(path) => player.append(ambient_loop(path)?.amplify(gain)),
-                        Sound::Click(tock) => player.append(click(tock).amplify(gain)),
+                        Sound::Pair(paths) => {
+                            player.append(pair(paths)?.repeat_infinite().amplify(gain))
+                        }
                         Sound::Clips(paths) => {
                             let clips = paths
                                 .into_iter()
@@ -217,14 +270,14 @@ impl Audio {
         });
         Self { tx, errors }
     }
-    pub fn play(&self, s: &Settings, sound: Sound, level: u8, ambient: bool) -> Result<()> {
+    pub fn play(&self, s: &Settings, sound: Sound, level: u8, channel: Channel) -> Result<()> {
         if level > 0 {
             self.tx
                 .try_send(Request::Play {
                     sound,
                     level,
                     settings: Box::new(s.clone()),
-                    ambient,
+                    channel,
                 })
                 .map_err(|_| anyhow::anyhow!("Playback queue unavailable"))?
         }
@@ -312,5 +365,27 @@ mod tests {
             );
         }
         Ok(())
+    }
+    #[test]
+    fn absent_saved_device_uses_default() {
+        let mut warning = None;
+        let opened = with_fallback(
+            "unplugged",
+            |id| {
+                anyhow::ensure!(id.is_empty(), "Disconnected");
+                Ok("default")
+            },
+            |w| warning = Some(w),
+        )
+        .unwrap();
+        assert_eq!(opened, "default");
+        assert!(warning.unwrap().contains("Using system default"));
+    }
+    #[test]
+    fn fallback_pairs_stay_one_second_apart() {
+        let data: Vec<_> = pair(None).unwrap().collect();
+        assert_eq!(data.len(), 96000);
+        assert!(data[1440..48000].iter().all(|v| *v == 0.));
+        assert_eq!(data[48000..49440], click(true).collect::<Vec<_>>());
     }
 }

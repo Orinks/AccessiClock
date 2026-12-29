@@ -96,3 +96,32 @@ impl Drop for Hotkey {
         }
     }
 }
+
+// Keep Prism and its selected reader alive while asynchronous speech drains.
+// Never use SAPI here. Time and alarm speech already have their own routing.
+pub fn announce_status(message: &str) {
+    use prismer::{Backend, Features, Prism};
+    thread_local! {
+        static PRISM:Option<&'static Prism>=Prism::new().ok().map(|p| &*Box::leak(Box::new(p)));
+        static READER:std::cell::RefCell<Option<Backend<'static>>>=const{std::cell::RefCell::new(None)};
+    }
+    READER.with(|reader| {
+        let Ok(mut reader) = reader.try_borrow_mut() else {
+            return;
+        };
+        if !reader
+            .as_ref()
+            .is_some_and(|b| b.supports(Features::IS_SUPPORTED_AT_RUNTIME))
+        {
+            *reader = PRISM.with(|p| {
+                (*p)?
+                    .acquire_best()
+                    .ok()
+                    .filter(|b| b.supports(Features::IS_SCREEN_READER))
+            });
+        }
+        if let Some(b) = reader.as_ref() {
+            let _ = b.speak(message, false);
+        }
+    })
+}

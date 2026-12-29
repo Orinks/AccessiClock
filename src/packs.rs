@@ -111,6 +111,32 @@ impl Pack {
     }
 }
 pub type Catalog = BTreeMap<String, Pack>;
+// Resolve scheduled cues independently. Recorded speech still validates its
+// whole sequence before playback, so missing words cannot change the time.
+pub fn cues(all: &Catalog, selected: &str, ids: &[&str]) -> (Vec<PathBuf>, Vec<String>) {
+    let mut files = vec![];
+    let mut warnings = std::collections::BTreeSet::new();
+    for id in ids {
+        let chosen = all
+            .get(selected)
+            .and_then(|p| p.files.get(*id))
+            .filter(|p| p.is_file());
+        if let Some(path) = chosen {
+            files.push(path.clone());
+        } else if (*id != "tick" || !all.contains_key(selected))
+            && let Some(path) = all
+                .get("default")
+                .and_then(|p| p.files.get(*id))
+                .filter(|p| p.is_file())
+        {
+            files.push(path.clone());
+            warnings.insert(format!("{selected}: using default {id}"));
+        } else {
+            warnings.insert(format!("{selected}: skipping missing {id}"));
+        }
+    }
+    (files, warnings.into_iter().collect())
+}
 pub fn scan(bundled: &Path, user: &Path) -> (Catalog, Vec<String>) {
     let mut all = Catalog::new();
     let mut errors = vec![];
@@ -197,7 +223,7 @@ pub fn import_zip(file: &Path, user: &Path, all: &Catalog) -> Result<String> {
         .join(file.file_stem().context("Invalid ZIP name")?);
     let mut budget = LIMIT;
     let mut manifest = None;
-    let mut voice_dir = None;
+    let mut voice_dirs = std::collections::BTreeSet::new();
     for i in 0..archive.len() {
         let entry = archive.by_index(i)?;
         let name = entry.enclosed_name().context("Unsafe ZIP path")?;
@@ -218,15 +244,23 @@ pub fn import_zip(file: &Path, user: &Path, all: &Catalog) -> Result<String> {
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
         {
-            voice_dir.get_or_insert_with(|| dir.to_owned());
+            voice_dirs.insert(dir.to_owned());
         }
         fs::create_dir_all(dir)?;
         let mut dest = fs::File::create_new(path)?;
         let bytes = std::io::copy(&mut entry.take(budget + 1), &mut dest)?;
         budget = budget.checked_sub(bytes).context("ZIP exceeds 512 MiB")?;
     }
+    ensure!(
+        if let Some(dir) = &manifest {
+            voice_dirs.iter().all(|p| p.starts_with(dir))
+        } else {
+            voice_dirs.len() <= 1
+        },
+        "ZIP contains multiple packs. Import one folder at a time"
+    );
     let folder = manifest
-        .or(voice_dir)
+        .or_else(|| voice_dirs.pop_first())
         .context("Missing clock.json or voice WAV files")?;
     import(&folder, user, all)
 }
@@ -320,6 +354,51 @@ mod tests {
                 assert!(!user.join("set").exists());
             }
         }
+        Ok(())
+    }
+    #[test]
+    fn missing_tick_never_cancels_chime_and_missing_pack_keeps_alarm() {
+        let root = Path::new("src/accessiclock/clocks");
+        let mut all = Catalog::new();
+        all.insert("default".into(), Pack::load(&root.join("default")).unwrap());
+        let mut partial = Pack::load(&root.join("digital")).unwrap();
+        partial.files.remove("tick");
+        partial.files.remove("alarm");
+        all.insert("partial".into(), partial);
+        let (files, warnings) = cues(&all, "partial", &["tick", "hour", "hour"]);
+        assert_eq!(files, vec![root.join("digital/hour.wav"); 2]);
+        assert_eq!(warnings.len(), 1);
+        for id in ["partial", "removed"] {
+            assert_eq!(
+                cues(&all, id, &["alarm"]).0,
+                [root.join("default/startup.wav")]
+            );
+        }
+        assert_eq!(
+            cues(&all, "removed", &["hour"]).0,
+            [root.join("default/hour.wav")]
+        );
+    }
+    #[test]
+    fn multiple_voice_folders_require_explicit_selection() -> Result<()> {
+        use std::io::Write;
+        let d = tempfile::tempdir()?;
+        let file = d.path().join("voices.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&file)?);
+        for id in ["one", "two"] {
+            zip.start_file(
+                format!("{id}/cuckoo.wav"),
+                zip::write::SimpleFileOptions::default(),
+            )?;
+            zip.write_all(include_bytes!("accessiclock/clocks/default/startup.wav"))?;
+        }
+        zip.finish()?;
+        assert!(
+            import_zip(&file, d.path(), &Catalog::new())
+                .unwrap_err()
+                .to_string()
+                .contains("multiple packs")
+        );
         Ok(())
     }
 }

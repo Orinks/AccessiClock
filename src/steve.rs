@@ -43,7 +43,7 @@ impl Method {
         } else {
             Digits
         };
-        // Check the complete vocabulary, including 24-hour readings.
+        // Check 12-hour vocabulary. Resolve optional 24-hour words on demand.
         let mut required = std::collections::BTreeSet::new();
         match method {
             BigBen => required.extend(["00", "15", "30", "45", "chime"].map(String::from)),
@@ -52,11 +52,11 @@ impl Method {
             }
             Hourly => required.extend((1..=12).map(|h| format!("hour{h:02}"))),
             _ => {
-                required.extend(["its", "o", "00", "am", "pm"].map(String::from));
-                for n in 0..60 {
+                required.extend(["its", "o", "am", "pm"].map(String::from));
+                for n in 1..60 {
                     required.extend(method.number(n, true))
                 }
-                for n in 0..24 {
+                for n in 1..=12 {
                     required.extend(method.number(n, false))
                 }
             }
@@ -145,7 +145,9 @@ impl Method {
                     ids.push("h".into())
                 }
                 if m == 0 {
-                    ids.push("00".into())
+                    if has("00") {
+                        ids.push("00".into())
+                    }
                 } else {
                     if m < 10 {
                         ids.push("o".into())
@@ -176,7 +178,7 @@ mod tests {
                 NaiveTime::from_hms_opt(h, m, 0).unwrap(),
                 h24,
                 false,
-                |_| false,
+                |id| id == "00",
             )
             .unwrap()
             .join(" ")
@@ -264,5 +266,21 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn twelve_hour_voice_without_zero_or_oclock() {
+        let has = |id: &str| {
+            matches!(id, "its" | "am" | "pm" | "o" | "30" | "40" | "50")
+                || id.parse::<u32>().is_ok_and(|n| (1..=20).contains(&n))
+        };
+        let method = Method::detect(has).unwrap();
+        let midnight = NaiveTime::from_hms_opt(0, 0, 0).unwrap();
+        assert_eq!(
+            method.ids(midnight, false, false, has).unwrap(),
+            ["its", "12", "am"]
+        );
+        let full = method.ids(midnight, true, false, has).unwrap();
+        assert_eq!(full, ["its", "0"]);
+        assert!(!has(&full[1]));
     }
 }

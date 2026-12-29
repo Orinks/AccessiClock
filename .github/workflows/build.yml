@@ -5,6 +5,7 @@ on:
     branches: [main, dev]
     paths:
       - 'Cargo.*'
+      - build.rs
       - 'src/*.rs'
       - 'src/accessiclock/clocks/**'
       - 'scripts/package.ps1'

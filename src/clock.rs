@@ -31,18 +31,72 @@ settings! {
 }
 
 impl Settings {
+    // The wxPython config accepted numbers stored as strings, short times
+    // and out-of-range slider values. Salvage fields independently.
+    fn migrate(raw: &mut serde_json::Value, defaults: &serde_json::Value) {
+        use serde_json::Value;
+        let Some(map) = raw.as_object_mut() else {
+            return;
+        };
+        for (key, value) in map.iter_mut() {
+            let Some(default) = defaults.get(key) else {
+                continue;
+            };
+            match key.as_str() {
+                "volume" | "speech_rate" => {
+                    let (min, max) = if key == "volume" { (0, 100) } else { (50, 300) };
+                    let number = value
+                        .as_i64()
+                        .or_else(|| value.as_str()?.trim().parse().ok());
+                    *value = number
+                        .map(|n| Value::from(n.clamp(min, max)))
+                        .unwrap_or_else(|| default.clone());
+                }
+                "alarm_time" | "quiet_start" | "quiet_end" => {
+                    *value = value
+                        .as_str()
+                        .and_then(|v| NaiveTime::parse_from_str(v.trim(), "%H:%M").ok())
+                        .map(|v| Value::String(v.format("%H:%M").to_string()))
+                        .unwrap_or_else(|| default.clone());
+                }
+                "time_format" if !matches!(value.as_str(), Some("12h" | "24h")) => {
+                    *value = default.clone()
+                }
+                "chime_style" if !matches!(value.as_str(), Some("classic" | "grandfather")) => {
+                    *value = default.clone()
+                }
+                "announcement_style"
+                    if !matches!(value.as_str(), Some("simple" | "natural" | "precise")) =>
+                {
+                    *value = default.clone()
+                }
+                _ if std::mem::discriminant(value) != std::mem::discriminant(default) => {
+                    *value = default.clone()
+                }
+                _ => {}
+            }
+        }
+        if let Some(volume) = map.get("volume").cloned() {
+            map.insert("alarm_volume".into(), volume);
+        }
+    }
     pub fn load(path: &Path) -> Result<Self> {
         ensure!(
             fs::metadata(path)?.len() < 1024 * 1024,
             "Settings file too large"
         );
         let defaults = serde_json::to_value(Self::default())?;
-        let raw: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+        let bytes = fs::read(path)?;
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes))?;
         ensure!(
             raw.as_object()
                 .is_some_and(|o| o.keys().any(|k| { defaults.get(k).is_some() })),
             "No AccessiClock settings found"
         );
+        if raw.get("alarm_volume").is_none() && raw.get("ambient_enabled").is_none() {
+            Self::migrate(&mut raw, &defaults);
+        }
         let s: Self = serde_json::from_value(raw)?;
         s.validate()?;
         Ok(s)
@@ -141,7 +195,7 @@ impl Settings {
 #[derive(Default)]
 pub struct Scheduler {
     minute: Option<(NaiveDate, u32, u32)>,
-    alarm: Option<NaiveDate>,
+    alarm: Option<(NaiveDate, u32, u32)>,
     second: Option<i64>,
 }
 #[derive(Default, Debug, PartialEq)]
@@ -157,11 +211,11 @@ impl Scheduler {
         let (h, m) = (t.hour(), t.minute());
         let key = (t.date(), h, m);
         if s.alarm_enabled
-            && self.alarm != Some(t.date())
+            && self.alarm != Some(key)
             && s.alarm_time == t.format("%H:%M").to_string()
         {
             out.alarm = true;
-            self.alarm = Some(t.date());
+            self.alarm = Some(key);
         }
         let quiet = s.quiet(t);
         let sec = t.and_utc().timestamp();
@@ -339,15 +393,45 @@ mod tests {
         assert!(!imported.ambient_enabled);
         assert_eq!(imported.alarm_time, "05:01");
         for json in [
-            r#"{"volume":101}"#,
-            r#"{"quiet_end":"25:01"}"#,
-            r#"{"alarm_time":3}"#,
+            r#"{"volume":101,"alarm_volume":85}"#,
+            r#"{"quiet_end":"25:01","alarm_volume":85}"#,
+            r#"{"alarm_time":3,"alarm_volume":85}"#,
             r#"{"unrelated":false}"#,
             "broken",
         ] {
             fs::write(&path, json)?;
             assert!(Settings::load(&path).is_err())
         }
+        Ok(())
+    }
+    #[test]
+    fn alarm_can_move_on_the_same_date() {
+        let mut s = Settings {
+            alarm_enabled: true,
+            ..Default::default()
+        };
+        let mut scheduler = Scheduler::default();
+        assert!(scheduler.poll(&s, at(7, 0)).alarm);
+        assert!(!scheduler.poll(&s, at(7, 0)).alarm);
+        s.alarm_time = "14:00".into();
+        assert!(scheduler.poll(&s, at(14, 0)).alarm);
+        assert!(!scheduler.poll(&s, at(14, 0)).alarm);
+    }
+    #[test]
+    fn migrate_bom_short_time_and_shared_alarm_volume() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.json");
+        fs::write(
+            &path,
+            "\u{feff}{\"volume\":150,\"alarm_time\":\"7:5\",\"clock\":\"digital\",\"chime_style\":\"unknown\"}",
+        )?;
+        let s = Settings::load(&path)?;
+        assert_eq!((s.volume, s.alarm_volume), (100, 100));
+        assert_eq!(s.alarm_time, "07:05");
+        assert_eq!(s.clock, "digital");
+        assert_eq!(s.chime_style, "classic");
+        fs::write(&path, r#"{"volume":"17"}"#)?;
+        assert_eq!(Settings::load(&path)?.alarm_volume, 17);
         Ok(())
     }
 }

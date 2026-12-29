@@ -7,7 +7,7 @@ mod steve;
 #[cfg(windows)]
 mod windows;
 use anyhow::{Context, Result, ensure};
-use audio::{Audio, Sound};
+use audio::{Audio, Channel, Sound};
 use chrono::{Local, NaiveDate, NaiveDateTime};
 use clock::{Scheduler, Settings};
 use form::{Form, add, button, column, page, row};
@@ -98,7 +98,9 @@ struct App {
 
 impl App {
     fn status(&self, msg: &str) {
-        self.status.change_value(msg)
+        self.status.change_value(msg);
+        #[cfg(windows)]
+        windows::announce_status(msg);
     }
     fn error(&self, msg: &str) {
         if self.status.get_value() == msg {
@@ -123,25 +125,25 @@ impl App {
     fn draft(&self) -> Settings {
         self.form.draft(&self.settings.borrow())
     }
-    fn background(&self, s: &Settings, id: &str) -> Result<()> {
+    fn background(&self, s: &Settings) -> Result<()> {
         let packs = self.packs.borrow();
         let p = packs
             .get(&s.clock)
+            .or_else(|| packs.get("default"))
             .context("Select an available chime pack")?;
         let sound = if p.has("ambient") {
             Sound::Loop(p.resolve("ambient")?)
         } else if p.has("tock") {
-            Sound::Clips(vec![p.resolve(if id == "ambient_tock" {
-                "tock"
-            } else {
-                "tick"
-            })?])
+            Sound::Pair(Some([p.resolve("tick")?, p.resolve("tock")?]))
         } else if p.has("ambient_tick") {
-            Sound::Clips(vec![p.resolve(id)?])
+            Sound::Pair(Some([
+                p.resolve("ambient_tick")?,
+                p.resolve("ambient_tock")?,
+            ]))
         } else {
-            Sound::Click(id == "ambient_tock")
+            Sound::Pair(None)
         };
-        self.audio.play(s, sound, s.tick_volume, true)
+        self.audio.play(s, sound, s.tick_volume, Channel::Ambient)
     }
     fn preview(&self) {
         let s = self.settings.borrow();
@@ -161,17 +163,19 @@ impl App {
         if level == 0 || ids.is_empty() {
             return Ok(());
         }
-        let packs = self.packs.borrow();
-        let p = packs
-            .get(&s.clock)
-            .context("Select an available chime pack")?;
-        let paths = ids.iter().map(|id| p.resolve(id)).collect::<Result<_>>()?;
-        self.audio.play(s, Sound::Clips(paths), level, false)
+        let (paths, warnings) = packs::cues(&self.packs.borrow(), &s.clock, ids);
+        if !warnings.is_empty() {
+            self.error(&warnings.join(". "))
+        }
+        if paths.is_empty() {
+            return Ok(());
+        }
+        self.audio.play(s, Sound::Clips(paths), level, Channel::Cue)
     }
     fn read(&self, s: &Settings, t: NaiveDateTime, scheduled: bool) -> Result<()> {
         let text = s.spoken(t);
         if !scheduled {
-            self.status(&text)
+            self.status.change_value(&text)
         }
         let sound = if s.voice_pack.is_empty() {
             Sound::Speech(text)
@@ -192,7 +196,7 @@ impl App {
                     .collect::<Result<_>>()?,
             )
         };
-        self.audio.play(s, sound, s.voice_volume, false)
+        self.audio.play(s, sound, s.voice_volume, Channel::Voice)
     }
     fn announce(&self) {
         self.report(self.read(&self.settings.borrow(), Local::now().naive_local(), false))
@@ -208,7 +212,7 @@ impl App {
                 s,
                 Sound::Speech(s.alarm_spoken_text.clone()),
                 s.alarm_volume,
-                false,
+                Channel::Cue,
             ))
         }
     }
@@ -249,8 +253,8 @@ impl App {
         if due.alarm {
             self.alarm(&s)
         }
-        if let Some(id) = due.ambient {
-            self.report(self.background(&s, id))
+        if due.ambient.is_some() {
+            self.report(self.background(&s))
         }
         self.report(self.clips(&s, &due.chimes, s.volume));
         if due.read {
@@ -485,6 +489,8 @@ impl App {
                 let mut menu = Menu::builder()
                     .append_item(10001, "&Show AccessiClock", "")
                     .append_item(10002, "Speak &time", "")
+                    .append_item(10004, "Test &chime", "")
+                    .append_item(10005, "Se&ttings…", "")
                     .append_item(10003, "E&xit", "")
                     .build();
                 let tray = a.tray.borrow().clone();
@@ -499,8 +505,14 @@ impl App {
                 match e.get_id() {
                     10001 => a.restore(),
                     10002 => a.announce(),
+                    10004 => a.preview(),
+                    10005 => {
+                        a.restore();
+                        a.book.set_selection(1);
+                        a.form.quiet_start.set_focus();
+                    }
                     10003 => {
-                        a.frame.close(false);
+                        a.frame.close(true);
                     }
                     _ => {}
                 }
@@ -518,7 +530,17 @@ impl App {
     }
 }
 
+fn trace(smoke: bool, stage: &str) {
+    if smoke {
+        eprintln!("Smoke: {stage}");
+        let path = env::temp_dir().join(format!("accessiclock-smoke-{}.log", std::process::id()));
+        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{stage}");
+        }
+    }
+}
 fn launch(paths: Paths, smoke: bool, passed: Rc<Cell<bool>>) {
+    trace(smoke, "Creating window");
     let frame = Frame::builder()
         .with_title("AccessiClock")
         .with_size(Size::new(690, 580))
@@ -531,14 +553,20 @@ fn launch(paths: Paths, smoke: bool, passed: Rc<Cell<bool>>) {
     add(&root, &time, 0);
     let book = Notebook::builder(&panel).build();
     book.set_name("Clock and settings");
+    book.set_accessibility_label("Clock and settings");
     let (home, layout) = page(&book, "Clock");
     let say = button(&home, &layout, "Speak &time (Space)");
     let test = button(&home, &layout, "Test &chime (F5)");
     let calendar = CalendarCtrl::builder(&home).build();
     calendar.set_name("Calendar. Use arrows to select a date");
+    calendar.set_accessibility_label("Calendar. Use arrows to select a date");
     add(&layout, &calendar, 1);
     let date = button(&home, &layout, "Speak selected &date");
     home.set_sizer(layout, true);
+    trace(
+        smoke,
+        "Creating settings and enumerating devices and voices",
+    );
     let form = Form::new(&book);
     add(&root, &book, 1);
     let buttons = row();
@@ -551,11 +579,13 @@ fn launch(paths: Paths, smoke: bool, passed: Rc<Cell<bool>>) {
         .with_style(TextCtrlStyle::ReadOnly)
         .build();
     status.set_name("Status");
+    status.set_accessibility_label("Status");
     add(&root, &status, 0);
     panel.set_sizer(root, true);
     let outer = column();
     add(&outer, &panel, 1);
     frame.set_sizer(outer, true);
+    trace(smoke, "Loading settings");
     let loaded = paths.settings();
     let warning = loaded
         .as_ref()
@@ -582,6 +612,7 @@ fn launch(paths: Paths, smoke: bool, passed: Rc<Cell<bool>>) {
         tray: RefCell::new(None),
     });
     app.refresh(settings.clone(), None);
+    trace(smoke, "Pack scan complete");
     if let Some(msg) = warning {
         app.error(&msg)
     }
@@ -598,9 +629,12 @@ fn launch(paths: Paths, smoke: bool, passed: Rc<Cell<bool>>) {
             && let Some(d) = NaiveDate::from_ymd_opt(d.year(), d.month().into(), d.day() as u32)
         {
             let text = d.format("%A, %B %-d, %Y").to_string();
-            a.status(&text);
+            a.status.change_value(&text);
             let s = a.settings.borrow();
-            a.report(a.audio.play(&s, Sound::Speech(text), s.voice_volume, false));
+            a.report(
+                a.audio
+                    .play(&s, Sound::Speech(text), s.voice_volume, Channel::Voice),
+            );
         }
     });
     click!(apply, a, {
@@ -631,7 +665,7 @@ fn launch(paths: Paths, smoke: bool, passed: Rc<Cell<bool>>) {
         a.status("Playback stopped")
     });
     exit.on_click(move |_| {
-        frame.close(false);
+        frame.close(true);
     });
     click!(app.form.preview, a, {
         let s = a.draft();
@@ -695,6 +729,13 @@ fn launch(paths: Paths, smoke: bool, passed: Rc<Cell<bool>>) {
     });
     let a = app.clone();
     frame.bind_internal(EventType::CLOSE_WINDOW, move |e: Event| {
+        #[cfg(windows)]
+        if e.can_veto() && a.settings.borrow().minimize_to_tray && a.tray.borrow().is_some() {
+            e.veto();
+            a.frame.hide();
+            return;
+        }
+        trace(smoke, "Closing window");
         a.timer.stop();
         a.audio.stop();
         #[cfg(windows)]
@@ -705,10 +746,14 @@ fn launch(paths: Paths, smoke: bool, passed: Rc<Cell<bool>>) {
                 icon.destroy()
             }
         }
+        if let Some(wx) = wxdragon::app::get_app_instance() {
+            wx.exit_main_loop()
+        }
         e.skip(true);
     });
     #[cfg(windows)]
     {
+        trace(smoke, "Creating tray icon");
         app.setup_tray();
         if settings.global_hotkeys_enabled {
             match windows::Hotkey::register(&settings.speak_time_hotkey) {
@@ -719,6 +764,7 @@ fn launch(paths: Paths, smoke: bool, passed: Rc<Cell<bool>>) {
             }
         }
     }
+    trace(smoke, "Showing frame");
     frame.show(true);
     book.set_selection(0);
     say.set_focus();
@@ -747,7 +793,11 @@ fn launch(paths: Paths, smoke: bool, passed: Rc<Cell<bool>>) {
                     time.get_label()
                 );
                 passed.set(valid);
-                frame.close(false);
+                trace(
+                    smoke,
+                    &format!("Window checks passed: {valid}, focus: {}", say.has_focus()),
+                );
+                frame.close(true);
             }
         }
     });
@@ -757,10 +807,12 @@ fn launch(paths: Paths, smoke: bool, passed: Rc<Cell<bool>>) {
 fn main() -> Result<()> {
     let portable = env::args_os().any(|s| s == "--portable");
     let smoke = env::args_os().any(|s| s == "--smoke-test");
+    trace(smoke, "Entered main");
     let paths = Paths::new(portable)?;
     let passed = Rc::new(Cell::new(false));
     let flag = passed.clone();
     wxdragon::main(move |_| launch(paths, smoke, flag)).map_err(|e| anyhow::anyhow!("{e}"))?;
+    trace(smoke, "Event loop finished");
     ensure!(!smoke || passed.get(), "Native smoke checks failed");
     Ok(())
 }

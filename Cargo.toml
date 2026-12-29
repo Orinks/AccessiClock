@@ -17,3 +17,6 @@ zip = { version = "8", default-features = false, features = ["deflate"] }
 prismer = {version="0.1.6",features=["static"]}
 windows-sys = {version="0.61",features=["Win32_UI_Input_KeyboardAndMouse","Win32_UI_WindowsAndMessaging"]}
 winreg = "0.55"
+
+[build-dependencies]
+embed-manifest = "1.4"

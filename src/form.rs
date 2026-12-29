@@ -34,6 +34,7 @@ fn field<W: WxWidget>(panel: &Panel, s: &BoxSizer, text: &str, create: impl FnOn
     label(panel, &line, text);
     let control = create();
     control.set_name(text);
+    control.set_accessibility_label(text);
     add(&line, &control, 1);
     s.add_sizer(&line, 0, SizerFlag::Expand, 0);
     control
