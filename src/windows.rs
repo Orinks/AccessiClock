@@ -97,31 +97,32 @@ impl Drop for Hotkey {
     }
 }
 
-// Keep Prism and its selected reader alive while asynchronous speech drains.
-// Never use SAPI here. Time and alarm speech already have their own routing.
+// Reader discovery may block. Keep the reader on its own thread, without
+// delaying the GUI or the clock's audio engine. No SAPI fallback for status.
 pub fn announce_status(message: &str) {
     use prismer::{Backend, Features, Prism};
-    thread_local! {
-        static PRISM:Option<&'static Prism>=Prism::new().ok().map(|p| &*Box::leak(Box::new(p)));
-        static READER:std::cell::RefCell<Option<Backend<'static>>>=const{std::cell::RefCell::new(None)};
-    }
-    READER.with(|reader| {
-        let Ok(mut reader) = reader.try_borrow_mut() else {
-            return;
-        };
-        if !reader
-            .as_ref()
-            .is_some_and(|b| b.supports(Features::IS_SUPPORTED_AT_RUNTIME))
-        {
-            *reader = PRISM.with(|p| {
-                (*p)?
-                    .acquire_best()
-                    .ok()
-                    .filter(|b| b.supports(Features::IS_SCREEN_READER))
-            });
-        }
-        if let Some(b) = reader.as_ref() {
-            let _ = b.speak(message, false);
-        }
-    })
+    static STATUS: std::sync::OnceLock<mpsc::SyncSender<String>> = std::sync::OnceLock::new();
+    let sender = STATUS.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<String>(8);
+        thread::spawn(move || {
+            let Ok(prism) = Prism::new() else { return };
+            let mut reader: Option<Backend<'_>> = None;
+            while let Ok(text) = rx.recv() {
+                if !reader
+                    .as_ref()
+                    .is_some_and(|b| b.supports(Features::IS_SUPPORTED_AT_RUNTIME))
+                {
+                    reader = prism
+                        .acquire_best()
+                        .ok()
+                        .filter(|b| b.supports(Features::IS_SCREEN_READER));
+                }
+                if let Some(b) = &reader {
+                    let _ = b.speak(&text, false);
+                }
+            }
+        });
+        tx
+    });
+    let _ = sender.try_send(message.to_owned());
 }

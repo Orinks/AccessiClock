@@ -59,19 +59,13 @@ impl Paths {
     }
     fn settings(&self) -> Result<Settings> {
         let legacy = self.config.with_file_name("config.json");
-        let mut s = if self.config.try_exists()? {
+        let s = if self.config.try_exists()? {
             Settings::load(&self.config)?
         } else if legacy.try_exists()? {
             Settings::load(&legacy)?
         } else {
             Settings::default()
         };
-        for (id, name) in audio::devices() {
-            if name == s.audio_device_name {
-                s.audio_device_name = id;
-                break;
-            }
-        }
         Ok(s)
     }
 }
@@ -86,6 +80,7 @@ struct App {
     settings: RefCell<Settings>,
     packs: RefCell<Catalog>,
     paths: Paths,
+    smoke: bool,
     audio: Audio,
     schedule: RefCell<Scheduler>,
     was_quiet: Cell<bool>,
@@ -217,6 +212,7 @@ impl App {
         }
     }
     fn poll(&self) {
+        self.form.collect_audio_choices(&self.settings);
         let t = Local::now().naive_local();
         let s = self.settings.borrow();
         let display = t
@@ -272,12 +268,6 @@ impl App {
                 "Select an available time voice"
             );
         }
-        ensure!(
-            audio::devices()
-                .iter()
-                .any(|(k, _)| k == &s.audio_device_name),
-            "Select an available output"
-        );
         #[cfg(windows)]
         let change = {
             let old = self.settings.borrow();
@@ -309,6 +299,7 @@ impl App {
     }
     fn refresh(&self, mut draft: Settings, new: Option<String>) {
         let (packs, errors) = packs::scan(&self.paths.bundled, &self.paths.user);
+        trace(self.smoke, "Populating pack controls");
         if let Some(id) = new
             && let Some(pack) = packs.get(&id)
         {
@@ -319,8 +310,15 @@ impl App {
             }
         }
         self.form.refresh(&packs);
+        trace(self.smoke, "Restoring settings controls");
         self.form.show(&draft);
         self.packs.replace(packs);
+        trace(self.smoke, "Settings restored");
+        if !self.frame.is_shown() && errors.is_empty() {
+            self.status
+                .change_value("Ready. Use Tab to move between controls");
+            return;
+        }
         if errors.is_empty() {
             self.status("Packs refreshed. Apply to save selections")
         } else {
@@ -563,11 +561,8 @@ fn launch(paths: Paths, smoke: bool, passed: Rc<Cell<bool>>) {
     add(&layout, &calendar, 1);
     let date = button(&home, &layout, "Speak selected &date");
     home.set_sizer(layout, true);
-    trace(
-        smoke,
-        "Creating settings and enumerating devices and voices",
-    );
-    let form = Form::new(&book);
+    trace(smoke, "Creating settings controls");
+    let form = Form::new(&book, smoke);
     add(&root, &book, 1);
     let buttons = row();
     let apply = button(&panel, &buttons, "&Apply settings");
@@ -592,6 +587,7 @@ fn launch(paths: Paths, smoke: bool, passed: Rc<Cell<bool>>) {
         .err()
         .map(|e| format!("Cannot load settings. Using defaults until Apply. {e:#}"));
     let settings = loaded.unwrap_or_default();
+    trace(smoke, "Starting audio worker and timer");
     let app = Rc::new(App {
         frame,
         book,
@@ -600,6 +596,7 @@ fn launch(paths: Paths, smoke: bool, passed: Rc<Cell<bool>>) {
         status,
         form,
         paths,
+        smoke,
         settings: RefCell::new(settings.clone()),
         packs: RefCell::new(Catalog::new()),
         audio: Audio::new(),
@@ -611,6 +608,7 @@ fn launch(paths: Paths, smoke: bool, passed: Rc<Cell<bool>>) {
         #[cfg(windows)]
         tray: RefCell::new(None),
     });
+    trace(smoke, "Scanning clock packs");
     app.refresh(settings.clone(), None);
     trace(smoke, "Pack scan complete");
     if let Some(msg) = warning {
@@ -777,6 +775,9 @@ fn launch(paths: Paths, smoke: bool, passed: Rc<Cell<bool>>) {
     let a = app.clone();
     let mut ticks = 0;
     app.timer.on_tick(move |_| {
+        if smoke && ticks == 0 {
+            trace(smoke, "First timer event");
+        }
         a.poll();
         if smoke {
             ticks += 1;

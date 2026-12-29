@@ -40,6 +40,12 @@ fn field<W: WxWidget>(panel: &Panel, s: &BoxSizer, text: &str, create: impl FnOn
     control
 }
 type Choices = Vec<(String, String)>;
+enum Update {
+    Devices(Choices),
+    #[cfg(windows)]
+    Voices(Choices),
+    Finished,
+}
 fn options(values: &[&str]) -> Choices {
     values
         .iter()
@@ -87,10 +93,14 @@ type Read = Box<dyn Fn(&mut Settings)>;
 type Write = Box<dyn Fn(&Settings)>;
 pub struct Form {
     read: Vec<Read>,
+    smoke: bool,
     write: Vec<Write>,
     clock: Rc<Select>,
     voice: Rc<Select>,
     device: Rc<Select>,
+    discovery: RefCell<Option<std::sync::mpsc::Receiver<Update>>>,
+    #[cfg(windows)]
+    system: Rc<Select>,
     pub import: Button,
     pub zip: Button,
     pub archive: Button,
@@ -107,7 +117,7 @@ pub struct Form {
     pub quiet_end: TextCtrl,
 }
 impl Form {
-    pub fn new(book: &Notebook) -> Self {
+    pub fn new(book: &Notebook, smoke: bool) -> Self {
         let mut read: Vec<Read> = vec![];
         let mut write: Vec<Write> = vec![];
         macro_rules! check {
@@ -190,7 +200,13 @@ impl Form {
         p.set_sizer(s, true);
 
         let (p, s) = page(book, "Audio");
-        let device = select!(p, s, audio_device_name, "Output device", audio::devices());
+        let device = select!(
+            p,
+            s,
+            audio_device_name,
+            "Output device",
+            vec![(String::new(), "System default".into())]
+        );
         spin!(p, s, volume, "Chime volume (%)", 0, 100);
         spin!(p, s, voice_volume, "Voice volume (%)", 0, 100);
         spin!(p, s, alarm_volume, "Alarm volume (%)", 0, 100);
@@ -226,13 +242,15 @@ impl Form {
             interval.set(&v.reading_interval.to_string())
         }));
         #[cfg(windows)]
-        {
-            let mut voices = vec![(String::new(), "Default SAPI voice".into())];
-            for name in audio::voices().unwrap_or_default() {
-                voices.push((name.clone(), name))
-            }
-            select!(p, s, system_voice, "System voice", voices);
-        }
+        let system = {
+            select!(
+                p,
+                s,
+                system_voice,
+                "System voice",
+                vec![(String::new(), "Default SAPI voice".into())]
+            )
+        };
         spin!(p, s, speech_rate, "Speech rate (50 to 300)", 50, 300);
         let test_voice = button(&p, &s, "Test time voice");
         check!(
@@ -291,10 +309,14 @@ impl Form {
         p.set_sizer(s, true);
         Self {
             read,
+            smoke,
             write,
             clock,
             voice,
             device,
+            discovery: RefCell::new(None),
+            #[cfg(windows)]
+            system,
             import,
             zip,
             archive,
@@ -311,6 +333,42 @@ impl Form {
             quiet_end,
         }
     }
+    // Device drivers and speech engines can block during COM initialization.
+    // Only the GUI thread updates controls, preserving edits made meanwhile.
+    pub fn collect_audio_choices(&self, active: &RefCell<Settings>) {
+        let mut pending = self.discovery.borrow_mut();
+        if let Some(rx) = pending.as_ref() {
+            while let Ok(update) = rx.try_recv() {
+                match update {
+                    Update::Devices(items) => {
+                        let resolve = |value: &str| {
+                            items
+                                .iter()
+                                .find(|(id, name)| id == value || name == value)
+                                .map(|(id, _)| id.clone())
+                                .unwrap_or_else(|| value.to_owned())
+                        };
+                        let selected = resolve(&self.device.read());
+                        let mut s = active.borrow_mut();
+                        s.audio_device_name = resolve(&s.audio_device_name);
+                        drop(s);
+                        self.device.fill(items);
+                        self.device.set(&selected);
+                    }
+                    #[cfg(windows)]
+                    Update::Voices(items) => {
+                        let selected = self.system.read();
+                        self.system.fill(items);
+                        self.system.set(&selected);
+                    }
+                    Update::Finished => {
+                        *pending = None;
+                        break;
+                    }
+                }
+            }
+        }
+    }
     pub fn refresh(&self, all: &Catalog) {
         self.clock.fill(
             all.iter()
@@ -325,10 +383,26 @@ impl Form {
                 .map(|(id, p)| (id.clone(), format!("{id} — {}", p.name))),
         );
         self.voice.fill(voices);
-        self.device.fill(audio::devices());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.discovery.replace(Some(rx));
+        std::thread::spawn(move || {
+            let _ = tx.send(Update::Devices(audio::devices()));
+            #[cfg(windows)]
+            {
+                let mut voices = vec![(String::new(), "Default SAPI voice".into())];
+                for name in audio::voices().unwrap_or_default() {
+                    voices.push((name.clone(), name))
+                }
+                let _ = tx.send(Update::Voices(voices));
+            }
+            let _ = tx.send(Update::Finished);
+        });
     }
     pub fn show(&self, s: &Settings) {
-        for f in &self.write {
+        for (i, f) in self.write.iter().enumerate() {
+            if self.smoke {
+                crate::trace(true, &format!("Restoring control {i}"))
+            }
             f(s)
         }
     }
