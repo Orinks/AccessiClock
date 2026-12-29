@@ -76,6 +76,7 @@ struct App {
     time: StaticText,
     say: Button,
     status: TextCtrl,
+    alarm_message: RefCell<Option<String>>,
     form: Form,
     settings: RefCell<Settings>,
     packs: RefCell<Catalog>,
@@ -91,17 +92,28 @@ struct App {
     tray: RefCell<Option<Rc<TaskBarIcon>>>,
 }
 
+fn advisory(alarm: Option<&str>, warning: &str) -> String {
+    match alarm {
+        Some(text) => format!("{text} — {warning}"),
+        None => warning.into(),
+    }
+}
+
 impl App {
     fn status(&self, msg: &str) {
+        self.alarm_message.take();
         self.status.change_value(msg);
         #[cfg(windows)]
         windows::announce_status(msg);
     }
     fn error(&self, msg: &str) {
-        if self.status.get_value() == msg {
+        let display = advisory(self.alarm_message.borrow().as_deref(), msg);
+        if self.status.get_value() == display {
             return;
         }
-        self.status(msg);
+        self.status.change_value(&display);
+        #[cfg(windows)]
+        windows::announce_status(msg);
         eprintln!("{msg}");
         if self.settings.borrow().debug_logging
             && let Ok(mut f) = fs::OpenOptions::new()
@@ -170,6 +182,7 @@ impl App {
     fn read(&self, s: &Settings, t: NaiveDateTime, scheduled: bool) -> Result<()> {
         let text = s.spoken(t);
         if !scheduled {
+            self.alarm_message.take();
             self.status.change_value(&text)
         }
         let sound = if s.voice_pack.is_empty() {
@@ -198,7 +211,9 @@ impl App {
     }
     fn alarm(&self, s: &Settings) {
         self.audio.stop();
-        self.status(&format!("Alarm. {}", s.alarm_spoken_text));
+        let message = format!("Alarm. {}", s.alarm_spoken_text);
+        self.status(&message);
+        self.alarm_message.replace(Some(message));
         if s.alarm_sound_enabled {
             self.report(self.clips(s, &["alarm"], s.alarm_volume))
         }
@@ -562,7 +577,8 @@ fn launch(paths: Paths, smoke: bool, passed: Rc<Cell<bool>>) {
     let date = button(&home, &layout, "Speak selected &date");
     home.set_sizer(layout, true);
     trace(smoke, "Creating settings controls");
-    let form = Form::new(&book, smoke);
+    let (outputs, updates) = std::sync::mpsc::channel();
+    let form = Form::new(&book, smoke, outputs);
     add(&root, &book, 1);
     let buttons = row();
     let apply = button(&panel, &buttons, "&Apply settings");
@@ -594,12 +610,13 @@ fn launch(paths: Paths, smoke: bool, passed: Rc<Cell<bool>>) {
         time,
         say,
         status,
+        alarm_message: RefCell::new(None),
         form,
         paths,
         smoke,
         settings: RefCell::new(settings.clone()),
         packs: RefCell::new(Catalog::new()),
-        audio: Audio::new(),
+        audio: Audio::new(updates),
         schedule: RefCell::new(Scheduler::default()),
         was_quiet: Cell::new(false),
         timer: Timer::new(&frame),
@@ -627,6 +644,7 @@ fn launch(paths: Paths, smoke: bool, passed: Rc<Cell<bool>>) {
             && let Some(d) = NaiveDate::from_ymd_opt(d.year(), d.month().into(), d.day() as u32)
         {
             let text = d.format("%A, %B %-d, %Y").to_string();
+            a.alarm_message.take();
             a.status.change_value(&text);
             let s = a.settings.borrow();
             a.report(
@@ -816,4 +834,15 @@ fn main() -> Result<()> {
     trace(smoke, "Event loop finished");
     ensure!(!smoke || passed.get(), "Native smoke checks failed");
     Ok(())
+}
+
+#[test]
+fn alarm_text_survives_pack_and_device_advisories() {
+    for msg in ["gone: using default alarm", "Selected device unavailable"] {
+        assert_eq!(
+            advisory(Some("Alarm. Breakfast"), msg),
+            format!("Alarm. Breakfast — {msg}")
+        );
+        assert_eq!(advisory(None, msg), msg);
+    }
 }

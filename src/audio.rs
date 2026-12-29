@@ -13,6 +13,38 @@ use std::{
     sync::mpsc::{self, Receiver, SyncSender},
 };
 
+pub type Outputs = Vec<(String, String)>;
+pub fn device_id(saved: &str, items: &Outputs) -> String {
+    if items.iter().any(|(id, _)| id == saved) {
+        return saved.into();
+    }
+    items
+        .iter()
+        .find(|(_, label)| label == saved)
+        .map(|(id, _)| id.clone())
+        .unwrap_or_else(|| saved.into())
+}
+
+// Share discovery with the settings form. Only the playback worker waits,
+// and only on the first non-default output. No dependency on GUI timer order.
+struct DeviceList {
+    updates: Receiver<Outputs>,
+    items: Option<Outputs>,
+}
+impl DeviceList {
+    fn resolve(&mut self, saved: &str, timeout: std::time::Duration) -> String {
+        if saved.is_empty() {
+            return String::new();
+        }
+        if self.items.is_none() {
+            self.items = Some(self.updates.recv_timeout(timeout).unwrap_or_default());
+        }
+        for list in self.updates.try_iter() {
+            self.items = Some(list)
+        }
+        device_id(saved, self.items.as_ref().unwrap())
+    }
+}
 pub fn devices() -> Vec<(String, String)> {
     let mut result = vec![(String::new(), "System default".into())];
     if let Ok(list) = cpal::default_host().output_devices() {
@@ -183,10 +215,14 @@ pub struct Audio {
     pub errors: Receiver<String>,
 }
 impl Audio {
-    pub fn new() -> Self {
+    pub fn new(updates: Receiver<Outputs>) -> Self {
         let (tx, rx) = mpsc::sync_channel(24);
         let (report, errors) = mpsc::channel();
         std::thread::spawn(move || {
+            let mut devices = DeviceList {
+                updates,
+                items: None,
+            };
             let mut sink = None;
             let mut current = String::new();
             let mut queue: Option<Player> = None;
@@ -213,11 +249,15 @@ impl Audio {
                     continue;
                 };
                 let result = (|| -> Result<()> {
-                    if sink.is_none() || current != settings.audio_device_name {
-                        let stream = with_fallback(&settings.audio_device_name, output, |msg| {
+                    let device = devices.resolve(
+                        &settings.audio_device_name,
+                        std::time::Duration::from_secs(2),
+                    );
+                    if sink.is_none() || current != device {
+                        let stream = with_fallback(&device, output, |msg| {
                             let _ = report.send(msg);
                         })?;
-                        current = settings.audio_device_name.clone();
+                        current = device;
                         queue = Some(Player::connect_new(stream.mixer()));
                         tick = Some(Player::connect_new(stream.mixer()));
                         voice = Some(Player::connect_new(stream.mixer()));
@@ -387,5 +427,48 @@ mod tests {
         assert_eq!(data.len(), 96000);
         assert!(data[1440..48000].iter().all(|v| *v == 0.));
         assert_eq!(data[48000..49440], click(true).collect::<Vec<_>>());
+    }
+    #[test]
+    fn startup_waits_for_named_headset_without_false_fallback() {
+        use std::time::Duration;
+        let (tx, updates) = mpsc::channel();
+        let mut list = DeviceList {
+            updates,
+            items: None,
+        };
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            tx.send(vec![("wasapi:42".into(), "My Headset".into())])
+                .unwrap();
+        });
+        let device = list.resolve("My Headset", Duration::from_secs(2));
+        let opened = with_fallback(
+            &device,
+            |id| {
+                anyhow::ensure!(id == "wasapi:42", "wrong output");
+                Ok(())
+            },
+            |_| panic!("unexpected warning"),
+        );
+        assert!(opened.is_ok());
+        assert_eq!(list.resolve("wasapi:42", Duration::ZERO), "wasapi:42");
+    }
+    #[test]
+    fn slow_device_list_can_recover_after_timeout() {
+        let (tx, updates) = mpsc::channel();
+        let mut list = DeviceList {
+            updates,
+            items: None,
+        };
+        assert_eq!(
+            list.resolve("My Headset", std::time::Duration::ZERO),
+            "My Headset"
+        );
+        tx.send(vec![("alsa:headset".into(), "My Headset".into())])
+            .unwrap();
+        assert_eq!(
+            list.resolve("My Headset", std::time::Duration::ZERO),
+            "alsa:headset"
+        );
     }
 }

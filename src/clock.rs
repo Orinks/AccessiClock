@@ -76,7 +76,8 @@ impl Settings {
                 _ => {}
             }
         }
-        if let Some(volume) = map.get("volume").cloned() {
+        // Legacy zero muted chimes, while spoken alarms remained audible.
+        if let Some(volume) = map.get("volume").filter(|v| v.as_u64() != Some(0)).cloned() {
             map.insert("alarm_volume".into(), volume);
         }
     }
@@ -432,6 +433,23 @@ mod tests {
         assert_eq!(s.chime_style, "classic");
         fs::write(&path, r#"{"volume":"17"}"#)?;
         assert_eq!(Settings::load(&path)?.alarm_volume, 17);
+        Ok(())
+    }
+    #[test]
+    fn legacy_mute_keeps_alarm_but_native_mute_is_explicit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.json");
+        fs::write(
+            &path,
+            r#"{"volume":0,"alarm_enabled":true,"alarm_sound_enabled":false,"alarm_spoken_text":"Breakfast"}"#,
+        )?;
+        let mut s = Settings::load(&path)?;
+        assert_eq!((s.volume, s.alarm_volume), (0, 85));
+        assert_eq!(s.alarm_spoken_text, "Breakfast");
+        assert!(Scheduler::default().poll(&s, at(7, 0)).alarm);
+        s.alarm_volume = 0;
+        s.save(&path)?;
+        assert_eq!(Settings::load(&path)?.alarm_volume, 0);
         Ok(())
     }
 }

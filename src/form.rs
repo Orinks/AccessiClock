@@ -98,6 +98,7 @@ pub struct Form {
     clock: Rc<Select>,
     voice: Rc<Select>,
     device: Rc<Select>,
+    outputs: std::sync::mpsc::Sender<audio::Outputs>,
     discovery: RefCell<Option<std::sync::mpsc::Receiver<Update>>>,
     #[cfg(windows)]
     system: Rc<Select>,
@@ -117,7 +118,11 @@ pub struct Form {
     pub quiet_end: TextCtrl,
 }
 impl Form {
-    pub fn new(book: &Notebook, smoke: bool) -> Self {
+    pub fn new(
+        book: &Notebook,
+        smoke: bool,
+        outputs: std::sync::mpsc::Sender<audio::Outputs>,
+    ) -> Self {
         let mut read: Vec<Read> = vec![];
         let mut write: Vec<Write> = vec![];
         macro_rules! check {
@@ -314,6 +319,7 @@ impl Form {
             clock,
             voice,
             device,
+            outputs,
             discovery: RefCell::new(None),
             #[cfg(windows)]
             system,
@@ -341,13 +347,7 @@ impl Form {
             while let Ok(update) = rx.try_recv() {
                 match update {
                     Update::Devices(items) => {
-                        let resolve = |value: &str| {
-                            items
-                                .iter()
-                                .find(|(id, name)| id == value || name == value)
-                                .map(|(id, _)| id.clone())
-                                .unwrap_or_else(|| value.to_owned())
-                        };
+                        let resolve = |value: &str| audio::device_id(value, &items);
                         let selected = resolve(&self.device.read());
                         let mut s = active.borrow_mut();
                         s.audio_device_name = resolve(&s.audio_device_name);
@@ -385,8 +385,11 @@ impl Form {
         self.voice.fill(voices);
         let (tx, rx) = std::sync::mpsc::channel();
         self.discovery.replace(Some(rx));
+        let outputs = self.outputs.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Update::Devices(audio::devices()));
+            let items = audio::devices();
+            let _ = outputs.send(items.clone());
+            let _ = tx.send(Update::Devices(items));
             #[cfg(windows)]
             {
                 let mut voices = vec![(String::new(), "Default SAPI voice".into())];

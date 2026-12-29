@@ -17,7 +17,7 @@ Use **Apply settings** or Ctrl+S to save. **Cancel changes** restores saved sett
 - **Packs** selects a native sound pack and an independent recorded time voice. See the [manifest and Steve’s Clock compatibility notes](docs/packs.md).
 - **General** imports settings for review, exports a JSON copy and controls startup. Imported settings leave sign-in startup unchanged and disable the imported global shortcut until explicitly enabled.
 
-The normal data folder is `%APPDATA%\AccessiClock` or `$XDG_CONFIG_HOME/AccessiClock` (default `~/.config/AccessiClock`). Portable mode uses `data` beside the executable. On first run the program reads an existing wxPython `config.json` if present. Apply creates `rust-config.json` atomically. Migration accepts a UTF-8 BOM, normalizes short times, clamps legacy volume and speech rate and carries legacy volume to the alarm. Invalid files produce a status message and defaults. Back up a malformed file before applying. Optional error logging writes `accessiclock.log` alongside settings.
+The normal data folder is `%APPDATA%\AccessiClock` or `$XDG_CONFIG_HOME/AccessiClock` (default `~/.config/AccessiClock`). Portable mode uses `data` beside the executable. On first run the program reads an existing wxPython `config.json` if present. Apply creates `rust-config.json` atomically. Migration accepts a UTF-8 BOM, normalizes short times, clamps legacy volume and speech rate and carries positive legacy volume to the alarm. A legacy chime volume of zero keeps the alarm at its 85% default. Setting the Rust alarm volume to zero explicitly mutes it. Invalid files produce a status message and defaults. Back up a malformed file before applying. Optional error logging writes `accessiclock.log` alongside settings.
 
 ## Build from source
 
