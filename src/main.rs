@@ -88,6 +88,7 @@ struct App {
     paths: Paths,
     audio: Audio,
     schedule: RefCell<Scheduler>,
+    was_quiet: Cell<bool>,
     timer: Timer<Frame>,
     #[cfg(windows)]
     hotkey: RefCell<Option<windows::Hotkey>>,
@@ -122,7 +123,41 @@ impl App {
     fn draft(&self) -> Settings {
         self.form.draft(&self.settings.borrow())
     }
-    fn clips(&self, s: &Settings, ids: &[&str], level: u8, ambient: bool) -> Result<()> {
+    fn background(&self, s: &Settings, id: &str) -> Result<()> {
+        let packs = self.packs.borrow();
+        let p = packs
+            .get(&s.clock)
+            .context("Select an available chime pack")?;
+        let sound = if p.has("ambient") {
+            Sound::Loop(p.resolve("ambient")?)
+        } else if p.has("tock") {
+            Sound::Clips(vec![p.resolve(if id == "ambient_tock" {
+                "tock"
+            } else {
+                "tick"
+            })?])
+        } else if p.has("ambient_tick") {
+            Sound::Clips(vec![p.resolve(id)?])
+        } else {
+            Sound::Click(id == "ambient_tock")
+        };
+        self.audio.play(s, sound, s.tick_volume, true)
+    }
+    fn preview(&self) {
+        let s = self.settings.borrow();
+        let id = if self
+            .packs
+            .borrow()
+            .get(&s.clock)
+            .is_some_and(|p| p.has("preview"))
+        {
+            "preview"
+        } else {
+            "hour"
+        };
+        self.report(self.clips(&s, &[id], s.volume))
+    }
+    fn clips(&self, s: &Settings, ids: &[&str], level: u8) -> Result<()> {
         if level == 0 || ids.is_empty() {
             return Ok(());
         }
@@ -130,13 +165,8 @@ impl App {
         let p = packs
             .get(&s.clock)
             .context("Select an available chime pack")?;
-        if ambient && !p.has("ambient_tick") {
-            return self
-                .audio
-                .play(s, Sound::Click(ids[0] == "ambient_tock"), level, true);
-        }
         let paths = ids.iter().map(|id| p.resolve(id)).collect::<Result<_>>()?;
-        self.audio.play(s, Sound::Clips(paths), level, ambient)
+        self.audio.play(s, Sound::Clips(paths), level, false)
     }
     fn read(&self, s: &Settings, t: NaiveDateTime, scheduled: bool) -> Result<()> {
         let text = s.spoken(t);
@@ -171,7 +201,7 @@ impl App {
         self.audio.stop();
         self.status(&format!("Alarm. {}", s.alarm_spoken_text));
         if s.alarm_sound_enabled {
-            self.report(self.clips(s, &["alarm"], s.alarm_volume, false))
+            self.report(self.clips(s, &["alarm"], s.alarm_volume))
         }
         if !s.alarm_spoken_text.trim().is_empty() {
             self.report(self.audio.play(
@@ -211,14 +241,18 @@ impl App {
                 self.frame.hide()
             }
         }
+        let quiet = s.quiet(t);
+        if !self.was_quiet.replace(quiet) && quiet {
+            self.audio.silence_tick()
+        }
         let due = self.schedule.borrow_mut().poll(&s, t);
         if due.alarm {
             self.alarm(&s)
         }
         if let Some(id) = due.ambient {
-            self.report(self.clips(&s, &[id], s.tick_volume, true))
+            self.report(self.background(&s, id))
         }
-        self.report(self.clips(&s, &due.chimes, s.volume, false));
+        self.report(self.clips(&s, &due.chimes, s.volume));
         if due.read {
             self.report(self.read(&s, t, true))
         }
@@ -540,6 +574,7 @@ fn launch(paths: Paths, smoke: bool, passed: Rc<Cell<bool>>) {
         packs: RefCell::new(Catalog::new()),
         audio: Audio::new(),
         schedule: RefCell::new(Scheduler::default()),
+        was_quiet: Cell::new(false),
         timer: Timer::new(&frame),
         #[cfg(windows)]
         hotkey: RefCell::new(None),
@@ -557,10 +592,7 @@ fn launch(paths: Paths, smoke: bool, passed: Rc<Cell<bool>>) {
         }};
     }
     click!(say, a, a.announce());
-    click!(test, a, {
-        let s = a.settings.borrow();
-        a.report(a.clips(&s, &["hour"], s.volume, false))
-    });
+    click!(test, a, a.preview());
     click!(date, a, {
         if let Some(d) = calendar.get_date()
             && let Some(d) = NaiveDate::from_ymd_opt(d.year(), d.month().into(), d.day() as u32)
@@ -604,7 +636,7 @@ fn launch(paths: Paths, smoke: bool, passed: Rc<Cell<bool>>) {
     click!(app.form.preview, a, {
         let s = a.draft();
         let id = a.form.sound.get_string_selection().unwrap_or_default();
-        let ambient = id.starts_with("ambient_");
+        let ambient = matches!(id.as_str(), "ambient" | "tock");
         let level = if ambient {
             s.tick_volume
         } else if id == "alarm" {
@@ -612,7 +644,7 @@ fn launch(paths: Paths, smoke: bool, passed: Rc<Cell<bool>>) {
         } else {
             s.volume
         };
-        a.report(a.clips(&s, &[&id], level, ambient))
+        a.report(a.clips(&s, &[&id], level))
     });
     click!(app.form.test_alarm, a, a.alarm(&a.draft()));
     click!(app.form.refresh, a, a.refresh(a.draft(), None));
@@ -635,10 +667,7 @@ fn launch(paths: Paths, smoke: bool, passed: Rc<Cell<bool>>) {
     frame.bind_internal(EventType::CHAR_HOOK, move |e: Event| {
         let key = e.get_key_code().unwrap_or_default();
         match (e.cmd_down(), key) {
-            (false, WXK_F5) => {
-                let s = a.settings.borrow();
-                a.report(a.clips(&s, &["hour"], s.volume, false))
-            }
+            (false, WXK_F5) => a.preview(),
             (true, 44) => {
                 book.set_selection(1);
                 a.form.quiet_start.set_focus()
@@ -697,7 +726,7 @@ fn launch(paths: Paths, smoke: bool, passed: Rc<Cell<bool>>) {
         frame.iconize(true)
     }
     if settings.play_startup_sound && !settings.quiet(Local::now().naive_local()) {
-        app.report(app.clips(&settings, &["startup"], settings.volume, false))
+        app.report(app.clips(&settings, &["startup"], settings.volume))
     }
     let a = app.clone();
     let mut ticks = 0;

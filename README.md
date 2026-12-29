@@ -6,7 +6,7 @@ AccessiClock is a keyboard-first Rust desktop clock. It uses wxDragon for native
 
 For a Windows package, extract the entire folder and open **AccessiClock.exe**. Keep the adjacent **clocks** folder. For portable data, launch `AccessiClock.exe --portable` from a writable folder. A package requires no Python, pip or Cargo.
 
-The clock opens on **Speak time**. Press Space there, Alt+T from the clock tab, or use the configured Windows global shortcut. Use Tab and Shift+Tab for controls and Ctrl+Tab or the tab strip to move between pages. Arrow keys move the calendar selection. Choose **Speak selected date** to read it. F5 plays the saved hour sound. Ctrl+, opens alarm and quiet hours. Ctrl+D moves to output selection.
+The clock opens on **Speak time**. Press Space there, Alt+T from the clock tab, or use the configured Windows global shortcut. Use Tab and Shift+Tab for controls and Ctrl+Tab or the tab strip to move between pages. Arrow keys move the calendar selection. Choose **Speak selected date** to read it. F5 plays the saved pack preview, falling back to the hour sound. Ctrl+, opens alarm and quiet hours. Ctrl+D moves to output selection.
 
 Use **Apply settings** or Ctrl+S to save. **Cancel changes** restores saved settings. Test alarm and pack preview use your unsaved selections. Stop audio cancels current playback. Alt+F4 or Exit quits. Windows users can enable minimize to tray, sign-in startup and a global shortcut such as Ctrl+Alt+T. Use the notification icon to restore the clock, announce time or exit.
 

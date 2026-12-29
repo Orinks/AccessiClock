@@ -105,12 +105,29 @@ fn speak(player: &Player, text: &str, s: &Settings) -> Result<()> {
     player.append(Decoder::try_from(File::open(file)?)?);
     Ok(())
 }
+// Decode once, with a bounded allocation. Repeating the entire source keeps
+// trailing silence in the beat and eliminates UI timer jitter at loop joins.
+fn ambient_loop(path: PathBuf) -> Result<impl rodio::Source<Item = f32>> {
+    use rodio::Source;
+    const MAX_SAMPLES: usize = 48_000 * 2 * 60;
+    let decoder = Decoder::try_from(File::open(path)?)?;
+    let (channels, rate) = (decoder.channels(), decoder.sample_rate());
+    let samples: Vec<_> = decoder.take(MAX_SAMPLES + 1).collect();
+    anyhow::ensure!(
+        !samples.is_empty() && samples.len() <= MAX_SAMPLES,
+        "Invalid or oversized ambient loop"
+    );
+    Ok(rodio::buffer::SamplesBuffer::new(channels, rate, samples).repeat_infinite())
+}
+
 pub enum Sound {
+    Loop(PathBuf),
     Clips(Vec<PathBuf>),
     Speech(String),
     Click(bool),
 }
 enum Request {
+    SilenceTick,
     Play {
         sound: Sound,
         level: u8,
@@ -133,6 +150,12 @@ impl Audio {
             let mut queue: Option<Player> = None;
             let mut tick: Option<Player> = None;
             while let Ok(request) = rx.recv() {
+                if matches!(request, Request::SilenceTick) {
+                    if let Some(player) = &tick {
+                        player.skip_one()
+                    }
+                    continue;
+                }
                 let Request::Play {
                     sound,
                     level,
@@ -162,6 +185,7 @@ impl Audio {
                     use rodio::Source;
                     let gain = f32::from(level) / 100.;
                     match sound {
+                        Sound::Loop(path) => player.append(ambient_loop(path)?.amplify(gain)),
                         Sound::Click(tock) => player.append(click(tock).amplify(gain)),
                         Sound::Clips(paths) => {
                             let clips = paths
@@ -206,6 +230,9 @@ impl Audio {
         }
         Ok(())
     }
+    pub fn silence_tick(&self) {
+        let _ = self.tx.try_send(Request::SilenceTick);
+    }
     pub fn stop(&self) {
         let _ = self.tx.try_send(Request::Stop);
     }
@@ -234,5 +261,56 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a.len(), 1440);
         assert!(a.iter().chain(&b).all(|s| s.abs() < 1.0))
+    }
+    #[test]
+    #[ignore = "set ACCESSICLOCK_FIXTURES to the independent mechanical packs directory"]
+    fn mechanical_pack_integration() -> Result<()> {
+        use crate::packs::{self, Catalog};
+        use rodio::Source;
+        let root = PathBuf::from(
+            std::env::var_os("ACCESSICLOCK_FIXTURES").context("Missing fixture folder")?,
+        );
+        let user = tempfile::tempdir()?;
+        let mut previous = None;
+        for id in ["maple_desk", "oak_hall"] {
+            let installed = packs::import(&root.join(id), user.path(), &Catalog::new())?;
+            assert_eq!(installed, id);
+            let pack = packs::Pack::load(&user.path().join(id))?;
+            for key in [
+                "tick",
+                "tock",
+                "alarm",
+                "quarter_hour",
+                "half_hour",
+                "hour",
+                "startup",
+                "preview",
+            ] {
+                let decoder = Decoder::try_from(File::open(pack.resolve(key)?)?)?;
+                assert_eq!(decoder.sample_rate().get(), 48000);
+                assert_eq!(decoder.channels().get(), 1);
+                let data: Vec<_> = decoder.collect();
+                assert!(data.iter().any(|v| v.abs() > 0.001), "{id} {key} silent");
+                if key == "alarm" {
+                    if let Some(first) = previous.take() {
+                        assert_eq!(data, first)
+                    }
+                    previous = Some(data);
+                }
+            }
+            let original: Vec<_> =
+                Decoder::try_from(File::open(pack.resolve("ambient")?)?)?.collect();
+            assert_eq!(original.len(), 480000);
+            let repeated: Vec<_> = ambient_loop(pack.resolve("ambient")?)?
+                .take(960000)
+                .collect();
+            assert_eq!(repeated.len(), 960000);
+            assert!(
+                repeated
+                    .chunks_exact(original.len())
+                    .all(|cycle| cycle == original)
+            );
+        }
+        Ok(())
     }
 }

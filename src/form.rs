@@ -254,8 +254,8 @@ impl Form {
             "startup",
             "tick",
             "alarm",
-            "ambient_tick",
-            "ambient_tock",
+            "ambient",
+            "tock",
         ] {
             sound.append(id)
         }

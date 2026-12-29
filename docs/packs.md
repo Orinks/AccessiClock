@@ -6,7 +6,7 @@ Use **Remove a user pack** to move an inactive installed folder into `clocks/.re
 
 ## Native clock.json
 
-Keep the existing top-level `name` and `version` strings, optional `author` and `description`, and a `sounds` map from IDs to relative files. Use WAV, MP3, Ogg Vorbis or FLAC. The only new sound IDs are optional `ambient_tick` and `ambient_tock`.
+Keep the existing top-level `name` and `version` strings, optional `author` and `description`, and a `sounds` map from IDs to relative files. Use WAV, MP3, Ogg Vorbis or FLAC. The two optional mechanical pack IDs are `ambient` and `tock`.
 
 ```json
 {
@@ -22,13 +22,13 @@ Keep the existing top-level `name` and `version` strings, optional `author` and 
     "startup": "startup.wav",
     "alarm": "alarm.wav",
     "tick": "minute.wav",
-    "ambient_tick": "tick.wav",
-    "ambient_tock": "tock.wav"
+    "ambient": "ambient.wav",
+    "tock": "tock.wav"
   }
 }
 ```
 
-The minute tick precedes scheduled chimes and uses chime volume. Opt-in continuous ticking uses a separate mixer channel, mute and volume. Even seconds play ambient_tick and odd seconds play ambient_tock. Omit ambient_tock to repeat ambient_tick. Keep both below one second. A busy channel skips a beat. Older packs without either sound use a short built-in click. No audio delivery is required for this fallback. Quiet hours silence both tick modes. Missing declared files invalidate a pack. Missing requested sound IDs appear in Status.
+The minute tick precedes scheduled chimes and uses chime volume. Opt-in continuous ticking uses a separate mixer channel, mute and volume. When present, ambient loops the complete decoded file including trailing silence. The limit is 5,760,000 decoded samples. Without a loop, tock enables alternating tick and tock once per second. Older packs without either sound use a short built-in click. Continuous playback uses one source at a time. The prototype ambient_tick and ambient_tock one-shot names also work. Quiet hours silence both tick modes. Missing declared files invalidate a pack. Missing requested sound IDs appear in Status.
 
 ## Steve’s Talking Clock
 
@@ -37,3 +37,15 @@ Import an extracted folder of authorized WAV files. The loader matches case-inse
 The file lists describe methods 1–10. The implementation identifies simple, traditional, digits, full numbers, natural, Big Ben, cuckoo, hourly, split and Danish sets. It validates the full vocabulary and plans a sequence before opening clips. Choose the imported folder under **Time voice**. The system voice still reads dates and alarm text. Scheduled quarter readings can use announcement.wav. Hour readings can use hour1.wav and hour2.wav. Optional h.wav and m.wav follow spoken units.
 
 The reference lists filenames and roles, without a complete algorithm. The sequence tests document our interpretation, including unpadded digit hours, 00 at zero minutes, omitted AM/PM in 24-hour mode, whole-hour cuckoo and hourly playback and quarter-only Big Ben. Other times for these limited methods report an error. No claim of bit-for-bit parity with the original program, VAL extensions, per-interval voices, or Steve’s optional alarm-specific announcement sequence. Check real recordings before relying on a particular voice.
+
+## Verify the mechanical packs
+
+The [audio branch](https://github.com/Orinks/AccessiClock/tree/7b92fdb2e56090596985fb62ec2d32a2ed36eb35/src/accessiclock/clocks) is an independent fixture. The Rust tree contains no copies. To exercise the actual manifests, use a separate checkout and run this from the Rust branch.
+
+```sh
+git fetch origin codex/mechanical-clock-packs
+git worktree add --detach ../clock-assets 7b92fdb2e56090596985fb62ec2d32a2ed36eb35
+ACCESSICLOCK_FIXTURES=../clock-assets/src/accessiclock/clocks cargo test --locked -- --include-ignored
+```
+
+The integration test installs each folder into a temporary user directory and checks format, non-silence, shared alarm samples and exact repetition of both 480,000-frame loops. For GUI testing import the folders individually, choose Apply, use F5 for the pack demonstration and enable continuous ticking under Chimes. The stock Windows package includes only the packs present under the checkout's `src/accessiclock/clocks` at build time.
