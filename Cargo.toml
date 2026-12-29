@@ -1,0 +1,22 @@
+[package]
+name = "accessiclock"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+chrono = "0.4"
+serde = {version="1", features=["derive"]}
+serde_json = "1"
+anyhow = "1"
+tempfile = "3"
+rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "flac", "wav"] }
+wxdragon = "=0.9.25"
+zip = { version = "8", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+prismer = {version="0.1.6",features=["static"]}
+windows-sys = {version="0.61",features=["Win32_UI_Input_KeyboardAndMouse","Win32_UI_WindowsAndMessaging"]}
+winreg = "0.55"
+
+[build-dependencies]
+embed-manifest = "1.4"
