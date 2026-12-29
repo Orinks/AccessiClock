@@ -1,18 +1,9 @@
-# AccessiClock startup script for Windows
-
-# Check if virtual environment exists
-if (-not (Test-Path ".venv")) {
-    Write-Host "Creating virtual environment..."
-    python -m venv .venv
+# Run the Rust desktop application from a source checkout.
+$ErrorActionPreference = "Stop"
+Push-Location $PSScriptRoot
+try {
+    & cargo run --locked -- @args
+    if ($LASTEXITCODE -ne 0) { throw "AccessiClock exited with code $LASTEXITCODE" }
+} finally {
+    Pop-Location
 }
-
-# Activate virtual environment
-& ".venv\Scripts\Activate.ps1"
-
-# Install/update dependencies
-Write-Host "Checking dependencies..."
-pip install -e . --quiet
-
-# Run the application
-Write-Host "Starting AccessiClock..."
-python -m accessiclock

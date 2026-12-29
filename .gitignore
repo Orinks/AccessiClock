@@ -97,3 +97,6 @@ briefcase.*.log
 # Environment
 .env
 .env.*
+
+/target/
+/dist/

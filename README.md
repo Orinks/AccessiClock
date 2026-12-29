@@ -1,213 +1,47 @@
-# AccessiClock 🕐
+# AccessiClock
 
-An accessible talking clock application designed for visually impaired users, built with wxPython for native Windows accessibility support.
+AccessiClock is a keyboard-first Rust desktop clock. It uses wxDragon for native controls, Chrono for local time, Rodio/CPAL for audio and Prismer/SAPI for Windows speech. This branch is a port under review. Windows and assistive technology testing is still needed.
 
-## Features
+## Run
 
-- **Screen Reader Accessible**: Fully compatible with NVDA, JAWS, and Windows Narrator
-- **Customizable Chimes**: Hourly, half-hour, and quarter-hour chime options
-- **Clock Packs**: Switchable clock sound themes (Default, Digital, Westminster)
-- **Text-to-Speech**: Announces time on demand with customizable voice settings
-- **Quiet Hours**: Automatically silence chimes during specified times
-- **Portable Mode**: Run from USB drive without installation
+For a Windows package, extract the entire folder and open **AccessiClock.exe**. Keep the adjacent **clocks** folder. For portable data, launch `AccessiClock.exe --portable` from a writable folder. A package requires no Python, pip or Cargo.
 
-## Screenshot
+The clock opens on **Speak time**. Press Space there, Alt+T from the clock tab, or use the configured Windows global shortcut. Use Tab and Shift+Tab for controls and Ctrl+Tab or the tab strip to move between pages. Arrow keys move the calendar selection. Choose **Speak selected date** to read it. F5 plays the saved hour sound. Ctrl+, opens alarm and quiet hours. Ctrl+D moves to output selection.
 
-```
-┌─────────────────────────────────────────┐
-│ AccessiClock                        _ □ X│
-├─────────────────────────────────────────┤
-│ Current Time:                           │
-│ ┌─────────────────────────────────────┐ │
-│ │           3:45:30 PM                │ │
-│ └─────────────────────────────────────┘ │
-│ Ready. Use Tab to navigate controls.    │
-│                                         │
-│ Clock: [Default        ▼]               │
-│ Volume: 50%        [Change Volume]      │
-│                                         │
-│ Chime Intervals:                        │
-│ [✓] Hourly chimes                       │
-│ [ ] Half-hour chimes                    │
-│ [ ] Quarter-hour chimes                 │
-│                                         │
-│ [Test Chime] [Announce Time] [Settings] │
-└─────────────────────────────────────────┘
+Use **Apply settings** or Ctrl+S to save. **Cancel changes** restores saved settings. Test alarm and pack preview use your unsaved selections. Stop audio cancels current playback. Alt+F4 or Exit quits. Windows users can enable minimize to tray, sign-in startup and a global shortcut such as Ctrl+Alt+T. Use the notification icon to restore the clock, announce time or exit.
+
+- **Alarm and quiet hours** uses 24-hour HH:MM. Quiet hours include the start and exclude the end. Equal times leave the clock audible. Manual commands and the daily alarm bypass quiet hours. The clock must be running and awake. Deduplication lasts for this process.
+- **Chimes** schedules the hour, half and quarters. Grandfather quarters count position. Hour counts are independent. The minute tick plays before the chime. Continuous ticking is opt-in.
+- **Audio** selects output and separate chime, voice, alarm and continuous tick volumes. The alarm level covers its sound and spoken message. Refresh devices on the Packs tab after reconnecting hardware.
+- **Speech** chooses 12/24-hour time, style, scheduled reading interval, speech rate, Windows voice and focus announcements. Readings use wall-clock boundaries. Natural phrasing applies to 12-hour system speech.
+- **Packs** selects a native sound pack and an independent recorded time voice. See the [manifest and Steve’s Clock compatibility notes](docs/packs.md).
+- **General** imports settings for review, exports a JSON copy and controls startup. Imported settings leave sign-in startup unchanged and disable the imported global shortcut until explicitly enabled.
+
+The normal data folder is `%APPDATA%\AccessiClock` or `$XDG_CONFIG_HOME/AccessiClock` (default `~/.config/AccessiClock`). Portable mode uses `data` beside the executable. On first run the program reads an existing wxPython `config.json` if present. Apply creates `rust-config.json` atomically. Invalid data produces a status message and defaults. Back up a malformed file before applying. Optional error logging writes `accessiclock.log` alongside settings.
+
+## Build from source
+
+Use stable Rust (edition 2024, recent stable recommended), CMake, a C++ compiler, libclang and network access for the first wxWidgets source build. Run from the repository root.
+
+On Windows use the x64 MSVC toolchain, Visual Studio C++ desktop workload, Windows SDK and LLVM on PATH. Set LIBCLANG_PATH to the directory containing libclang.dll if necessary.
+
+```powershell
+.\start.ps1
+cargo test --locked
+.\scripts\package.ps1
 ```
 
-## Installation
+The packaging script builds release mode, stages the executable and clocks, checks the staged window and creates `dist/AccessiClock-Windows.zip`. The build workflow tests this path without publishing. The previous tag-driven Python release workflow is retired on this branch.
 
-### Requirements
+On Debian/Ubuntu install `build-essential cmake libclang-dev pkg-config libgtk-3-dev libgl-dev libglu1-mesa-dev libjpeg-dev libtiff-dev libasound2-dev libssl-dev espeak-ng xvfb xauth`. On macOS install Xcode command line tools and CMake. Unix builds use espeak-ng or macOS say for system speech. Tray, global shortcut, system voice picker and login registration are Windows-only. macOS is unverified.
 
-- Python 3.10 or higher
-- Windows 10/11 (primary), Linux/macOS (limited support)
-
-### From Source
-
-```bash
-# Clone the repository
-git clone https://github.com/orinks/AccessiClock.git
-cd AccessiClock
-
-# Create the local development environment
-uv sync --group dev
-
-# Run the application
-uv run python -m accessiclock
+```sh
+./start.sh
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+xvfb-run -a ./start.sh --portable --smoke-test
 ```
 
-### Development Installation
+On a desktop omit xvfb-run. For a Unix release build run `cargo build --release --locked` and copy `src/accessiclock/clocks` beside the binary. The native smoke test opens the real window, checks startup focus, labels, the clock display, settings and bundled pack discovery, then exits. It does not verify spoken output. Test Windows manually with NVDA and Narrator, especially tab order, quiet hours, tray restoration, hotkey conflicts and device changes.
 
-```bash
-uv sync --group dev
-```
-
-## Usage
-
-### Keyboard Shortcuts
-
-| Key | Action |
-|-----|--------|
-| Space | Announce current time |
-| F5 | Test chime sound |
-| Tab | Navigate between controls |
-| Ctrl+, | Open settings |
-| Alt+F4 | Exit application |
-
-### Clock Packs
-
-AccessiClock includes three built-in clock packs:
-
-- **Default**: Pleasant melodic chimes
-- **Digital**: Simple electronic beeps
-- **Westminster**: Classic Westminster-style chimes
-
-You can also import custom clock packs or create your own.
-
-### Creating Custom Clock Packs
-
-A clock pack is a folder containing:
-
-```
-my_clock_pack/
-├── clock.json      # Manifest file (required)
-├── hour.wav        # Hourly chime sound
-├── half_hour.wav   # Half-hour chime sound
-├── quarter_hour.wav # Quarter-hour chime sound
-├── preview.wav     # Preview/test sound
-└── startup.wav     # Startup sound (optional)
-```
-
-Example `clock.json`:
-
-```json
-{
-  "name": "My Custom Clock",
-  "author": "Your Name",
-  "description": "A custom clock pack.",
-  "version": "1.0.0",
-  "sounds": {
-    "hour": "hour.wav",
-    "half_hour": "half_hour.wav",
-    "quarter_hour": "quarter_hour.wav",
-    "preview": "preview.wav"
-  }
-}
-```
-
-## Configuration
-
-Settings are stored in:
-- Windows: `%APPDATA%\AccessiClock\config.json`
-- Linux: `~/.config/AccessiClock/config.json`
-- Portable mode: `./data/config.json`
-
-## Migration Notes
-
-- Current migration parity checklist: `docs/wxpython-migration-parity-checklist.md`
-
-## Development
-
-### Running Tests
-
-```bash
-# Run all tests
-uv run pytest tests/ -v
-
-# Run with coverage
-uv run pytest tests/ --cov=accessiclock
-
-# Run lint and type checks
-uv run ruff check src tests
-uv run mypy src
-```
-
-### Project Structure
-
-```
-AccessiClock/
-├── src/accessiclock/
-│   ├── __init__.py
-│   ├── app.py              # Main application class
-│   ├── main.py             # Entry point
-│   ├── constants.py        # Application constants
-│   ├── paths.py            # Path management
-│   ├── audio/
-│   │   ├── player.py       # Audio playback
-│   │   └── tts_engine.py   # Text-to-speech
-│   ├── services/
-│   │   ├── clock_service.py     # Chime scheduling
-│   │   └── clock_pack_loader.py # Clock pack management
-│   ├── clocks/             # Built-in clock packs
-│   │   ├── default/
-│   │   ├── digital/
-│   │   └── westminster/
-│   └── ui/
-│       ├── main_window.py  # Main window
-│       └── dialogs/        # Settings & clock manager
-├── tests/                  # Unit tests
-├── scripts/                # Utility scripts
-└── pyproject.toml         # Project configuration
-```
-
-### Generate Placeholder Sounds
-
-```bash
-python scripts/generate_sounds.py
-```
-
-## Accessibility
-
-AccessiClock is designed with accessibility as a primary goal:
-
-- All controls are keyboard accessible
-- Logical tab order for screen reader navigation
-- Status messages announced via accessible labels
-- High contrast support (uses system colors)
-- Large, readable clock display
-- Native Windows widgets for automatic accessibility support
-
-## License
-
-MIT License - see LICENSE file for details.
-
-## Contributing
-
-Contributions are welcome! Please:
-
-1. Fork the repository
-2. Create a feature branch
-3. Write tests for new functionality
-4. Ensure all tests pass
-5. Submit a pull request
-
-## Credits
-
-- Built with [wxPython](https://wxpython.org/)
-- TTS powered by [pyttsx3](https://pyttsx3.readthedocs.io/)
-- Accessibility testing with [NVDA](https://www.nvaccess.org/)
-
-## Support
-
-- Report issues on [GitHub Issues](https://github.com/orinks/AccessiClock/issues)
-- For accessibility feedback, please mention your screen reader and version
+The [legacy Python README](docs/python-reference.md) and source remain available for migration comparisons. The Rust executable uses only the clock assets from the old tree.
